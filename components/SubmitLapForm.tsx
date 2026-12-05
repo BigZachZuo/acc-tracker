@@ -5,7 +5,6 @@ import { submitLapTime, updateLapTime } from '../services/storageService';
 import Button from './Button';
 import Input from './Input';
 import InputDeviceIcon from './InputDeviceIcon';
-import { GoogleGenAI, Type } from "@google/genai";
 
 interface SubmitLapFormProps {
   track: Track;
@@ -24,8 +23,8 @@ const compressImage = (file: File): Promise<string> => {
       img.src = event.target?.result as string;
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        // Resize to max 1920x1920 - better for OCR while keeping payload reasonable
-        const MAX_SIZE = 1920;
+        // Resize to max 1600x1600 - better for OCR while keeping payload reasonable and saving tokens
+        const MAX_SIZE = 1600;
         let width = img.width;
         let height = img.height;
 
@@ -105,187 +104,55 @@ const SubmitLapForm: React.FC<SubmitLapFormProps> = ({ track: initialTrack, user
     setRawError('');
 
     try {
-      const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
-      if (!apiKey) {
-        console.error("API Key is missing in environment variables");
-        throw new Error("Missing API Key. Please check environment variables (VITE_API_KEY, API_KEY, or GEMINI_API_KEY).");
+      const response = await fetch('/api/analyze-lap', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ image: base64Full }),
+      });
+
+      const payload = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const serverRaw = payload?.rawError || payload?.error || `HTTP ${response.status}`;
+        setRawError(serverRaw);
+        setError(payload?.error || 'AI 识别失败，请稍后重试。');
+        setIsVerified(false);
+        return;
       }
 
-      // Clean base64 string (remove data:image/jpeg;base64, prefix)
-      const base64Data = base64Full.split(',')[1];
-      // Extract mime type dynamically, though we compressed to jpeg
-      const mimeType = base64Full.split(';')[0].split(':')[1];
+      const data = payload;
 
-      const ai = new GoogleGenAI({ apiKey });
-      
-      // Prepare Contexts
-      const carIds = CARS.map(c => c.id);
-      const trackIds = TRACKS.map(t => t.id);
-      
-      const carListContext = CARS.map(c => `ID: "${c.id}", Name: "${c.brand} ${c.name}"`).join('\n');
-      const trackListContext = TRACKS.map(t => `ID: "${t.id}", Name: "${t.name}"`).join('\n');
-
-      const prompt = `
-        Analyze this Assetto Corsa Competizione screenshot.
-        
-        Tasks:
-        1. **Fastest Lap**: Identify the FASTEST (lowest) valid lap time.
-           - CRITICAL: Scan the ENTIRE image. Do NOT stop at the first row.
-           - SCENARIO A (List/Leaderboard): The list is NOT always sorted. You MUST compare ALL valid times found.
-           - SCENARIO B (Single Lap/HUD): If only one valid lap time is visible, use that time.
-           - SCENARIO C (Pattern Match): Look for "M:SS.mmm" (e.g. "1:45.123").
-           - SCENARIO E (Driver Stats): On "Driver Stats" pages, the rightmost column contains lap times. Check EVERY row.
-           - List ALL valid times found in the \`allLapTimesFound\` field.
-           - Compare them numerically and select the ABSOLUTE LOWEST value.
-           - Ignore invalid laps (red text, '--:--', or marked with 'Invalid', 'C', '*').
-           - STRICT FORMAT: "Minutes:Seconds.Milliseconds" (e.g., 2:24.123 or 01:31.110).
-           - The number BEFORE the colon (:) is MINUTES.
-           - The number AFTER the colon (:) is SECONDS.
-           - The number AFTER the dot (.) is MILLISECONDS (must be 3 digits).
-           - WARNING: Do NOT swap Minutes and Seconds. 
-           - MILLISECONDS: Return as a STRING to preserve leading zeros (e.g. "097" for .097).
-        2. **Car**: Identify the Car Model for the FASTEST lap.
-           - Ensure the car matches the row where the fastest lap was found.
-        3. **Track**: Identify the Track Name. Match to the provided Track List.
-           - Look in UI headers, loading screens, or track map overlays.
-        4. **Conditions**: Identify Track Temperature (e.g., "Track: 24°C").
-
-        VALIDATION RULES:
-        - If a valid lap time is found, set "isValid" to true.
-        - If Car or Track cannot be identified (e.g. HUD doesn't show them), return null for those fields but KEEP "isValid" as true.
-        - Only return "isValid": false if NO valid lap time can be found or the image is clearly not from ACC.
-        - REASONING: You MUST populate the "reasoning" field. Explain which times you saw and why you picked the winner.
-
-        Lists:
-        [CARS]
-        ${carListContext}
-
-        [TRACKS]
-        ${trackListContext}
-      `;
-
-      let response;
-      let attempt = 0;
-      const maxAttempts = 3;
-
-      while (attempt < maxAttempts) {
-        try {
-          // Use 'gemini-2.0-flash' as it is stable and reliable for multimodal tasks
-          response = await ai.models.generateContent({
-            model: 'gemini-2.0-flash',
-            contents: {
-              parts: [
-                { inlineData: { mimeType: mimeType, data: base64Data } },
-                { text: prompt }
-              ]
-            },
-            config: {
-              maxOutputTokens: 1024,
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  isValid: { type: Type.BOOLEAN, description: "True if image contains valid ACC lap time data" },
-                  reasoning: { type: Type.STRING, description: "Explain step-by-step how the fastest lap was selected. List the times compared." },
-                  allLapTimesFound: { type: Type.ARRAY, items: { type: Type.STRING }, description: "List of all valid lap times found in the image (e.g. ['2:15.123', '2:14.567'])" },
-                  rawLapTime: { type: Type.STRING, description: "The exact string of the fastest lap time found (e.g. '2:14.567')" },
-                  minutes: { type: Type.INTEGER },
-                  seconds: { type: Type.INTEGER },
-                  milliseconds: { type: Type.STRING, description: "The milliseconds part as a STRING (e.g. '097', '123'). Must be 3 digits." },
-                  carId: { type: Type.STRING, enum: carIds, description: "ID from Car List" },
-                  trackId: { type: Type.STRING, enum: trackIds, description: "ID from Track List" },
-                  trackTemp: { type: Type.INTEGER },
-                },
-                required: ["isValid"]
-              }
-            }
-          });
-          break; // Success, exit loop
-        } catch (err: any) {
-          const isOverloaded = err.message?.includes('503') || err.message?.includes('overloaded') || err.status === 503 || err.message?.includes('429');
-          
-          if (isOverloaded && attempt < maxAttempts - 1) {
-            attempt++;
-            console.warn(`Gemini API Error. Retrying (Attempt ${attempt}/${maxAttempts})...`);
-            // Exponential backoff: 1s, 2s, 4s...
-            await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, attempt)));
-            continue;
-          }
-          
-          throw err; // Rethrow if not retryable or max attempts reached
-        }
+      // CHECK VALIDITY
+      if (!data?.isValid) {
+        setError("识别失败：无法从图片中识别出有效的圈速数据。请确保截图清晰包含圈速信息 (如HUD、结算页或排行榜)。");
+        setIsVerified(false);
+        return;
       }
 
-      const resultText = response?.text;
-      if (resultText) {
-        let cleanText = resultText.trim();
-        if (cleanText.startsWith('```')) {
-            cleanText = cleanText.replace(/^```json\s?/, '').replace(/^```\s?/, '').replace(/```$/, '');
-        }
+      if (data.minutes !== undefined && data.minutes !== null) setMinutes(data.minutes.toString());
+      if (data.seconds !== undefined && data.seconds !== null) setSeconds(data.seconds.toString());
+      if (data.milliseconds !== undefined && data.milliseconds !== null) setMillis(data.milliseconds.toString());
 
-        let data;
-        try {
-            data = JSON.parse(cleanText);
-        } catch (parseErr) {
-            console.error("JSON Parse Error:", parseErr);
-            console.error("Raw Text:", cleanText.slice(0, 500));
-            throw new Error("AI returned invalid JSON. Please try again.");
-        }
-        
-        // CHECK VALIDITY
-        if (!data.isValid) {
-            setError("识别失败：无法从图片中识别出有效的圈速数据。请确保截图清晰包含圈速信息 (如HUD、结算页或排行榜)。");
-            setIsVerified(false);
-            return;
-        }
+      // Track temp is manual now, do not set from AI
 
-        if (data.minutes !== undefined) setMinutes(data.minutes.toString());
-        if (data.seconds !== undefined) setSeconds(data.seconds.toString());
-        if (data.milliseconds !== undefined) setMillis(data.milliseconds.toString());
-        
-        // Track temp is manual now, do not set from AI
-        
-        if (data.carId && CARS.some(c => c.id === data.carId)) {
-          setCarId(data.carId);
-        }
-
-        if (data.trackId && TRACKS.some(t => t.id === data.trackId)) {
-          setTargetTrackId(data.trackId);
-        }
-
-        // Successfully analyzed via AI -> Set as Verified
-        setIsVerified(true);
+      if (data.carId && CARS.some(c => c.id === data.carId)) {
+        setCarId(data.carId);
       }
 
+      if (data.trackId && TRACKS.some(t => t.id === data.trackId)) {
+        setTargetTrackId(data.trackId);
+      }
+
+      // Successfully analyzed via AI -> Set as Verified
+      setIsVerified(true);
     } catch (err: any) {
       console.error("AI Analysis Failed:", err);
-      
-      const errorStr = err.message || JSON.stringify(err);
-      setRawError(errorStr); // Save raw error for display
-
-      let friendlyError = "AI 识别失败";
-
-      // Debug helper: Show last 4 chars of key to verify update
-      const keySuffix = process.env.API_KEY && process.env.API_KEY.length > 4 
-        ? process.env.API_KEY.slice(-4) 
-        : "****";
-
-      if (errorStr.includes("Project quota tier unavailable")) {
-        friendlyError = `项目配额受限 (Key尾号: ${keySuffix})。该 Key 关联的 Google Cloud 项目未绑定结算账户。如果您刚刚绑定了信用卡，可能需要等待几分钟生效。`;
-      } else if (errorStr.includes("403")) {
-        friendlyError = `API 权限不足 (Key尾号: ${keySuffix})。请检查 Key 是否有效，或尝试重新创建。`;
-      } else if (errorStr.includes("429") || errorStr.includes("RESOURCE_EXHAUSTED") || errorStr.includes("quota")) {
-        friendlyError = "配额耗尽 (429)。请稍后再试。";
-      } else if (errorStr.includes("503") || errorStr.includes("overloaded")) {
-        friendlyError = "AI 服务繁忙 (503)，正在重试但仍未恢复，请稍后再试。";
-      } else if (errorStr.includes("API Key") || errorStr.includes("400") || errorStr.includes("must be set") || errorStr.includes("Missing API Key")) {
-         friendlyError = "API Key 配置错误。请检查环境变量配置 (VITE_API_KEY 或 API_KEY)。";
-      } else if (errorStr.includes("404")) {
-         friendlyError = "模型不可用 (404)。请检查代码中使用的 Gemini 模型版本。";
-      }
-
-      setError(friendlyError);
-      setIsVerified(false); 
+      const errorStr = err?.message || 'Network error';
+      setRawError(errorStr);
+      setError("AI 识别请求失败，请检查网络连接后重试。");
+      setIsVerified(false);
     } finally {
       setIsAnalyzing(false);
     }
@@ -367,17 +234,6 @@ const SubmitLapForm: React.FC<SubmitLapFormProps> = ({ track: initialTrack, user
   };
 
   const currentTrack = TRACKS.find(t => t.id === targetTrackId) || initialTrack;
-
-  const BillingLink = () => (
-    <a 
-      href="https://console.cloud.google.com/billing" 
-      target="_blank" 
-      rel="noopener noreferrer"
-      className="block w-full bg-yellow-700 hover:bg-yellow-600 text-white text-center text-xs py-2 rounded transition-colors mt-2"
-    >
-      👉 点击此处前往 Google Cloud Console 绑定结算账户
-    </a>
-  );
 
   return (
     <div className="bg-slate-800 p-6 rounded-xl border border-slate-700 shadow-2xl max-w-lg mx-auto w-full animate-fade-in-up">
@@ -463,7 +319,6 @@ const SubmitLapForm: React.FC<SubmitLapFormProps> = ({ track: initialTrack, user
             {!isAnalyzing && error && (
                <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/90 backdrop-blur-sm rounded-lg z-10 p-4 text-center">
                   <div className="text-red-400 text-sm font-bold mb-1">{error}</div>
-                  {(error.includes("项目配额") || error.includes("Project quota")) && <BillingLink />}
                   
                   {/* Detailed Error for Debugging */}
                   {rawError && (
@@ -683,7 +538,6 @@ const SubmitLapForm: React.FC<SubmitLapFormProps> = ({ track: initialTrack, user
         {error && !previewImage && (
           <div className="bg-yellow-900/50 border border-yellow-500/50 text-yellow-200 px-4 py-3 rounded text-sm font-semibold break-words">
             <div>⚠️ {error}</div>
-            {(error.includes("项目配额") || error.includes("Project quota")) && <BillingLink />}
           </div>
         )}
 

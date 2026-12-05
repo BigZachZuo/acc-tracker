@@ -1,5 +1,8 @@
 {
   "name": "ACC Tracker Pro",
   "description": "The ultimate lap time leaderboard for Assetto Corsa Competizione. Track your times and compete with others.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

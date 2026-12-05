@@ -1,4 +1,4 @@
-import { Track, Car } from './types';
+import type { Track, Car } from './types';
 
 export const TRACKS: Track[] = [
   // Base Game
